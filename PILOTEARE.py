@@ -119,7 +119,7 @@ def cargar_banco_preguntas_completo():
 
 
 def guardar_vuelo_bitacora(datos_vuelo):
-    """Guarda un nuevo registro de vuelo en 'Bitacora' autoincrementando 'LogNro'."""
+    """Guarda un nuevo registro en 'Bitacora' autoincrementando 'LogNro'."""
     try:
         conn = st.connection("gsheets", type=GSheetsConnection)
 
@@ -170,13 +170,18 @@ def guardar_vuelo_bitacora(datos_vuelo):
             worksheet="Bitacora",
             data=df_actualizado,
         )
+        etiqueta = (
+            "Sesión de Simulador"
+            if datos_vuelo["Modelo"] == "Simulador"
+            else "Vuelo"
+        )
         st.success(
-            f"✅ ¡Vuelo N° {proximo_id} ({datos_vuelo['Etapa']}) registrado"
+            f"✅ ¡{etiqueta} N° {proximo_id} ({datos_vuelo['Etapa']}) registrado"
             " exitosamente en Google Sheets!"
         )
         return True
     except Exception as e:
-        st.error(f"No se pudo guardar el vuelo en Sheets: {e}")
+        st.error(f"No se pudo guardar el registro en Sheets: {e}")
         return False
 
 
@@ -323,11 +328,28 @@ def guardar_autoevaluacion_completa(datos_dict):
         )
 
 
+def detectar_filas_simulador(df):
+    """Devuelve una Serie booleana indicando qué registros son de Simulador."""
+    if df.empty:
+        return pd.Series(dtype=bool)
+    por_modelo = (
+        df["Modelo"].astype(str).str.strip().str.lower() == "simulador"
+        if "Modelo" in df.columns
+        else False
+    )
+    por_matricula = (
+        df["Aeronave"].astype(str).str.strip().str.upper() == "LV-RPN"
+        if "Aeronave" in df.columns
+        else False
+    )
+    return por_modelo | por_matricula
+
+
 # Carga inicial protegida por caché
 df_existente = cargar_datos_bitacora()
 BANCO_COMPLETO = cargar_banco_preguntas_completo()
 
-# Flota oficial del CUA
+# Flota oficial del CUA + Simulador (LV-RPN)
 FLOTA_CUA = {
     "LV-LGF (Cessna 150)": {"modelo": "Cessna 150", "mat": "LV-LGF"},
     "LV-JPK (Cessna 150)": {"modelo": "Cessna 150", "mat": "LV-JPK"},
@@ -337,6 +359,7 @@ FLOTA_CUA = {
     "LV-OEE (Cessna 152)": {"modelo": "Cessna 152", "mat": "LV-OEE"},
     "LV-IKE (Cessna 172)": {"modelo": "Cessna 172", "mat": "LV-IKE"},
     "LV-S042 (Tecnam)": {"modelo": "Tecnam P92", "mat": "LV-S042"},
+    "LV-RPN (Simulador)": {"modelo": "Simulador", "mat": "LV-RPN"},
     "Otro / Avión Visitante": {"modelo": "Otro", "mat": "LV-"},
 }
 
@@ -447,12 +470,12 @@ opcion_menu = st.sidebar.radio(
 login()
 
 # -----------------------------------------------------------------------------
-# SECCIÓN 1: REGISTRAR NUEVO VUELO & COTIZACIÓN DEL DÓLAR
+# SECCIÓN 1: REGISTRAR NUEVO VUELO O SESIÓN DE SIMULADOR
 # -----------------------------------------------------------------------------
 if opcion_menu == "📝 Registrar Vuelo":
-    st.header("📝 Registrar Nuevo Vuelo (Formato Libro Azul CUA)")
+    st.header("📝 Registrar Nuevo Vuelo / Simulador (Formato Libro Azul CUA)")
 
-    st.subheader("💵 Cotización & Calculadora de Hora de Vuelo")
+    st.subheader("💵 Cotización & Calculadora de Hora")
     col_cot1, col_cot2, col_cot3 = st.columns(3)
 
     with col_cot1:
@@ -466,11 +489,11 @@ if opcion_menu == "📝 Registrar Vuelo":
 
     with col_cot2:
         costo_hora_ars = st.number_input(
-            "Valor Hora de Vuelo (ARS)",
+            "Valor Hora Avión / Simulador (ARS)",
             min_value=0,
             value=235000,
             step=1000,
-            help="Valor fijado por defecto en $235.000.",
+            help="Ajustá este valor si el turno es de simulador (LV-RPN).",
         )
 
     with col_cot3:
@@ -486,32 +509,37 @@ if opcion_menu == "📝 Registrar Vuelo":
     if not st.session_state.authenticated:
         st.warning(
             "🔒 Esta sección está protegida. Por favor, iniciá sesión en la barra"
-            " lateral para registrar vuelos."
+            " lateral para registrar vuelos o sesiones de simulador."
         )
     else:
         with st.form("vuelo_oficial_form", clear_on_submit=True):
             col1, col2, col3 = st.columns(3)
 
             with col1:
-                fecha_vuelo = st.date_input("Fecha de Vuelo", datetime.date.today())
+                fecha_vuelo = st.date_input("Fecha", datetime.date.today())
                 etapa_vuelo = st.selectbox(
                     "Etapa del Libro Azul",
                     ["Etapa B", "Etapa A"],
                     index=0,
-                    help="Seleccionar la etapa correspondiente según el libro azul.",
+                    help="El simulador LV-RPN corresponde a Etapa B.",
                 )
                 instructor = st.text_input(
                     "Instructor a Cargo", value="Juan Cruz Arrascaeta"
                 )
                 avion_sel = st.selectbox(
-                    "Aeronave del CUA", list(FLOTA_CUA.keys()), index=3
+                    "Aeronave / Simulador CUA",
+                    list(FLOTA_CUA.keys()),
+                    index=8,
+                    help="Seleccioná LV-RPN (Simulador) para entrenamientos en tierra.",
                 )
 
             with col2:
-                hora_salida = st.time_input("Hora Salida", datetime.time(12, 0))
-                hora_llegada = st.time_input("Hora Llegada", datetime.time(12, 48))
+                hora_salida = st.time_input("Hora Salida / Inicio", datetime.time(12, 0))
+                hora_llegada = st.time_input("Hora Llegada / Fin", datetime.time(13, 0))
                 aterrizajes = st.number_input(
-                    "Aterrizajes Realizados", min_value=1, value=3
+                    "Aterrizajes Realizados (0 si es Simulador)",
+                    min_value=0,
+                    value=0,
                 )
 
             with col3:
@@ -519,7 +547,7 @@ if opcion_menu == "📝 Registrar Vuelo":
                     "Horas Doble Comando (DC)",
                     min_value=0.0,
                     max_value=5.0,
-                    value=0.8,
+                    value=1.0,
                     step=0.1,
                 )
                 horas_vs = st.number_input(
@@ -537,30 +565,23 @@ if opcion_menu == "📝 Registrar Vuelo":
                 )
 
             st.markdown("---")
-            leccion_default = (
-                "Lección N° 1 (Etapa B). Práctica de aterrizaje con full flaps y"
-                " escape con full flaps.\n"
-                "- Actitud más pronunciada. Ojo con 'comerse' el flare.\n"
-                "- Flare suave para no salir a volar por exceso de sustentación.\n"
-                "- Escape: Velocidad + ascenso positivo -> Subir flaps de 10° en 10°."
-            )
             leccion = st.text_area(
                 "Detalle de la Lección / Maniobras Realizadas",
-                value=leccion_default,
+                value=(
+                    "Entrenamiento en Simulador (LV-RPN) - Etapa B. Procedimientos"
+                    " básicos por instrumentos, radionavegación y emergencias."
+                ),
             )
             anecdotario = st.text_area(
                 "Anecdotario / Sensaciones Personales",
-                value=(
-                    "Primer vuelo de Etapa B. Muy buen control en la maniobra de"
-                    " escape."
-                ),
+                value="Primera sesión en simulador LV-RPN.",
             )
             meteorologia = st.text_input(
-                "Meteorología / Pista en Uso",
-                value="Viento 8 nudos del Este. Pista 35",
+                "Meteorología / Pista en Uso / Condiciones",
+                value="Simulador - Condiciones configuradas en cabina",
             )
 
-            btn_guardar = st.form_submit_button("💾 Guardar Vuelo en Bitácora Digital")
+            btn_guardar = st.form_submit_button("💾 Guardar en Bitácora Digital")
 
             if btn_guardar:
                 info_aeronave = FLOTA_CUA[avion_sel]
@@ -594,24 +615,33 @@ elif opcion_menu == "📊 Ver Bitácora":
     st.header("📊 Libro de Vuelo Digital (Historial Registrado)")
 
     if not df_existente.empty:
-        col_f1, _ = st.columns([2, 2])
+        col_f1, col_f2 = st.columns([2, 2])
         with col_f1:
             filtro_etapa = st.multiselect(
                 "Filtrar por Etapa:",
                 options=["Etapa A", "Etapa B"],
                 default=["Etapa A", "Etapa B"],
             )
+        with col_f2:
+            filtro_tipo = st.multiselect(
+                "Filtrar por Tipo:",
+                options=["Avión", "Simulador"],
+                default=["Avión", "Simulador"],
+            )
+
+        es_sim_df = detectar_filas_simulador(df_existente)
+        tipo_serie = es_sim_df.map({True: "Simulador", False: "Avión"})
 
         df_mostrar = df_existente[
             df_existente["Etapa"].isin(filtro_etapa)
+            & tipo_serie.isin(filtro_tipo)
         ].reset_index(drop=True)
 
         st.info(
             "💡 **Tip:** Hacé clic en la casilla o en cualquier fila de la tabla"
-            " para ver arriba la tarjeta completa con el detalle del vuelo."
+            " para ver arriba la tarjeta completa con el detalle del registro."
         )
 
-        # Placeholder arriba de la tabla para desplegar el detalle de la fila elegida
         contenedor_detalle = st.empty()
 
         evento_seleccion = st.dataframe(
@@ -636,10 +666,17 @@ elif opcion_menu == "📊 Ver Bitácora":
         if filas_seleccionadas:
             idx_fila = filas_seleccionadas[0]
             vuelo = df_mostrar.iloc[idx_fila]
+            es_sim_fila = (
+                str(vuelo.get("Modelo", "")).strip().lower() == "simulador"
+                or str(vuelo.get("Aeronave", "")).strip().upper() == "LV-RPN"
+            )
+            icono_cab = "🕹️" if es_sim_fila else "🔍"
+            titulo_tipo = "Sesión Simulador" if es_sim_fila else "Vuelo"
 
             with contenedor_detalle.container(border=True):
                 st.subheader(
-                    f"🔍 Detalle del Vuelo N° {vuelo.get('LogNro', idx_fila + 1)} —"
+                    f"{icono_cab} Detalle de {titulo_tipo} N°"
+                    f" {vuelo.get('LogNro', idx_fila + 1)} —"
                     f" {vuelo.get('Fecha', 'S/D')} ({vuelo.get('Etapa', 'Etapa A')})"
                 )
 
@@ -648,7 +685,7 @@ elif opcion_menu == "📊 Ver Bitácora":
                 aeronave_txt = f"{vuelo.get('Aeronave', 'N/A')}" + (
                     f" ({modelo_txt})" if pd.notna(modelo_txt) and modelo_txt else ""
                 )
-                c1.markdown(f"**✈️ Aeronave:** {aeronave_txt}")
+                c1.markdown(f"**✈️ Equipo:** {aeronave_txt}")
                 c2.markdown(f"**👨‍✈️ Instructor:** {vuelo.get('Instructor', 'N/A')}")
                 c3.markdown(
                     f"**⏱️ Horario:** {vuelo.get('Hora_Salida', '--')} a"
@@ -662,10 +699,10 @@ elif opcion_menu == "📊 Ver Bitácora":
                 c5.markdown(f"**⏱️ Horas DC:** {vuelo.get('Horas_DC', 0)} hs")
                 c6.markdown(f"**⏱️ Horas VS:** {vuelo.get('Horas_VS', 0)} hs")
                 c7.markdown(
-                    f"**⏱️ Total Vuelo:** {vuelo.get('Horas_Totales', 0)} hs"
+                    f"**⏱️ Total Sesión:** {vuelo.get('Horas_Totales', 0)} hs"
                 )
                 c8.markdown(
-                    f"**🌤️ Meteorología:** {vuelo.get('Meteorologia', 'N/A')}"
+                    f"**🌤️ Condiciones:** {vuelo.get('Meteorologia', 'N/A')}"
                 )
 
                 st.markdown("---")
@@ -700,32 +737,35 @@ elif opcion_menu == "🎮 Trivia & Progreso":
         "👥 Trivia Desafío & Amigos (Casual)",
     ])
 
-    # --- TAB 1: PROGRESO DE HORAS, ETAPAS, COSTO Y MATRIZ DE MANIOBRAS ---
+    # --- TAB 1: PROGRESO DE HORAS (AVIÓN VS SIMULADOR), COSTO Y MANIOBRAS ---
     with tab1:
-        st.header("📊 Avance hacia la Licencia PPA (Mínimo ANAC: 40 hs)")
+        st.header("📊 Avance hacia la Licencia PPA (Mínimo ANAC: 40 hs reales)")
 
         HORAS_OBJETIVO = 40.0
         if not df_existente.empty and "Horas_Totales" in df_existente.columns:
+            es_sim = detectar_filas_simulador(df_existente)
+            df_avion = df_existente[~es_sim]
+            df_sim = df_existente[es_sim]
+
+            # Horas válidas para las 40 hs ANAC (solo avión real)
             horas_dc = (
-                pd.to_numeric(df_existente.get("Horas_DC"), errors="coerce")
+                pd.to_numeric(df_avion.get("Horas_DC"), errors="coerce")
                 .dropna()
                 .sum()
             )
             horas_vs = (
-                pd.to_numeric(df_existente.get("Horas_VS"), errors="coerce")
+                pd.to_numeric(df_avion.get("Horas_VS"), errors="coerce")
                 .dropna()
                 .sum()
             )
             horas_totales = (
-                pd.to_numeric(df_existente.get("Horas_Totales"), errors="coerce")
+                pd.to_numeric(df_avion.get("Horas_Totales"), errors="coerce")
                 .dropna()
                 .sum()
             )
             hs_etapa_a = (
                 pd.to_numeric(
-                    df_existente[df_existente["Etapa"] == "Etapa A"][
-                        "Horas_Totales"
-                    ],
+                    df_avion[df_avion["Etapa"] == "Etapa A"]["Horas_Totales"],
                     errors="coerce",
                 )
                 .dropna()
@@ -733,15 +773,22 @@ elif opcion_menu == "🎮 Trivia & Progreso":
             )
             hs_etapa_b = (
                 pd.to_numeric(
-                    df_existente[df_existente["Etapa"] == "Etapa B"][
-                        "Horas_Totales"
-                    ],
+                    df_avion[df_avion["Etapa"] == "Etapa B"]["Horas_Totales"],
                     errors="coerce",
                 )
                 .dropna()
                 .sum()
             )
-            vuelos_contados = len(df_existente)
+
+            # Horas de simulador LV-RPN (separadas)
+            horas_simulador = (
+                pd.to_numeric(df_sim.get("Horas_Totales"), errors="coerce")
+                .dropna()
+                .sum()
+            )
+            sesiones_simulador = len(df_sim)
+
+            # Inversión económica total (Avión + Simulador)
             costo_total_ars = (
                 pd.to_numeric(df_existente.get("Costo_ARS"), errors="coerce")
                 .dropna()
@@ -754,40 +801,46 @@ elif opcion_menu == "🎮 Trivia & Progreso":
             )
         else:
             horas_dc, horas_vs, horas_totales = 14.2, 0.0, 14.2
-            hs_etapa_a, hs_etapa_b, vuelos_contados = 13.4, 0.8, 17
+            hs_etapa_a, hs_etapa_b = 13.4, 0.8
+            horas_simulador, sesiones_simulador = 0.0, 0
             costo_total_ars, costo_total_usd = 0, 0.0
 
         porcentaje = min(1.0, horas_totales / HORAS_OBJETIVO)
 
         r1c1, r1c2, r1c3, r1c4 = st.columns(4)
         r1c1.metric(
-            "Horas Totales",
+            "Horas Reales PPA (Avión)",
             f"{horas_totales:.1f} hs",
             delta=f"-{max(0.0, HORAS_OBJETIVO - horas_totales):.1f} hs para 40 hs",
         )
-        r1c2.metric("Horas Etapa A", f"{hs_etapa_a:.1f} hs")
-        r1c3.metric("Horas Etapa B", f"{hs_etapa_b:.1f} hs")
-        r1c4.metric("Vuelos Registrados", f"{vuelos_contados}")
+        r1c2.metric("Horas Etapa A (Avión)", f"{hs_etapa_a:.1f} hs")
+        r1c3.metric("Horas Etapa B (Avión)", f"{hs_etapa_b:.1f} hs")
+        r1c4.metric(
+            "🕹️ Simulador (LV-RPN)",
+            f"{horas_simulador:.1f} hs",
+            delta=f"{sesiones_simulador} sesiones",
+            delta_color="off",
+        )
 
         r2c1, r2c2, r2c3, r2c4 = st.columns(4)
-        r2c1.metric("Doble Comando (DC)", f"{horas_dc:.1f} hs")
-        r2c2.metric("Solo (VS)", f"{horas_vs:.1f} hs")
+        r2c1.metric("Doble Comando (DC Avión)", f"{horas_dc:.1f} hs")
+        r2c2.metric("Solo (VS Avión)", f"{horas_vs:.1f} hs")
         r2c3.metric("Gasto Total ARS", f"${costo_total_ars:,.0f}")
         r2c4.metric("Gasto Total USD", f"USD {costo_total_usd:,.2f}")
 
-        st.subheader("Barra del Curso")
+        st.subheader("Barra del Curso (Horas Reales de Vuelo)")
         st.progress(porcentaje)
         st.caption(
             f"🚀 Completaste el **{porcentaje * 100:.1f}%** de las 40 horas"
-            " reglamentarias de vuelo."
+            " reglamentarias en aeronave (sin contar simulador)."
         )
 
         st.markdown("---")
         st.subheader("🎯 Matriz de Autoevaluación de Maniobras PPA (16 Maniobras)")
         st.caption(
             "Cambiá a una nota del **1 al 10** únicamente las maniobras que"
-            " practicaste en el vuelo de hoy (las no practicadas déjalas en"
-            " **'N/A'**)."
+            " practicaste en el vuelo o simulador de hoy (las no practicadas"
+            " déjalas en **'N/A'**)."
         )
 
         df_matriz_init = pd.DataFrame({
