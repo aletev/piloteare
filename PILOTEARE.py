@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import datetime
 import random
+import firebase_admin
+from firebase_admin import credentials, firestore
 import pandas as pd
+import requests
 import streamlit as st
-from streamlit_gsheets import GSheetsConnection
 
 # -----------------------------------------------------------------------------
 # 1. CONFIGURACIÓN DE PÁGINA STREAMLIT
@@ -31,99 +33,160 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
 # -----------------------------------------------------------------------------
-# 2. SISTEMA DE AUTENTICACIÓN / LOGIN
+# 2. CONEXIÓN CON FIREBASE (FIRESTORE + REST AUTH)
 # -----------------------------------------------------------------------------
-USUARIO_ADMIN = "ale"
-PASSWORD_ADMIN = "cua150"
+@st.cache_resource
+def init_firestore():
+    if not firebase_admin._apps:
+        cred_dict = dict(st.secrets["firebase"])
+        cred = credentials.Certificate(cred_dict)
+        firebase_admin.initialize_app(cred)
+    return firestore.client()
 
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
+
+db = init_firestore()
+FIREBASE_API_KEY = st.secrets["FIREBASE_WEB_API_KEY"]
 
 
-def login():
+def firebase_login(email, password):
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={FIREBASE_API_KEY}"
+    resp = requests.post(
+        url,
+        json={"email": email, "password": password, "returnSecureToken": True},
+        timeout=10,
+    )
+    return resp.json()
+
+
+def firebase_signup(email, password, nombre_piloto):
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FIREBASE_API_KEY}"
+    resp = requests.post(
+        url,
+        json={"email": email, "password": password, "returnSecureToken": True},
+        timeout=10,
+    )
+    data = resp.json()
+    if "localId" in data:
+        uid = data["localId"]
+        db.collection("usuarios").document(uid).set({
+            "nombre": nombre_piloto,
+            "email": email,
+            "fecha_alta": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        })
+    return data
+
+
+# Estado de sesión por usuario
+for k, v in {
+    "authenticated": False,
+    "uid": None,
+    "user_email": None,
+    "user_nombre": None,
+}.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+
+def login_sidebar():
     st.sidebar.markdown("---")
-    st.sidebar.subheader("🔒 Acceso Administrador")
+    st.sidebar.subheader("🔒 Acceso Pilotos CUA")
 
     if not st.session_state.authenticated:
-        user_input = st.sidebar.text_input("Usuario", key="login_user")
-        pass_input = st.sidebar.text_input(
-            "Contraseña", type="password", key="login_pass"
-        )
-        if st.sidebar.button("Iniciar Sesión"):
-            if user_input == USUARIO_ADMIN and pass_input == PASSWORD_ADMIN:
-                st.session_state.authenticated = True
-                st.sidebar.success("¡Bienvenido, Alejandro!")
-                st.rerun()
-            else:
-                st.sidebar.error("Credenciales incorrectas")
+        tab_in, tab_reg = st.sidebar.tabs(["Ingresar", "Crear Cuenta"])
+
+        with tab_in:
+            email_in = st.text_input("Email", key="login_email")
+            pass_in = st.text_input(
+                "Contraseña", type="password", key="login_pass"
+            )
+            if st.button("Iniciar Sesión", use_container_width=True):
+                res = firebase_login(email_in.strip(), pass_in)
+                if "localId" in res:
+                    uid = res["localId"]
+                    doc_user = db.collection("usuarios").document(uid).get()
+                    nombre = (
+                        doc_user.to_dict().get("nombre")
+                        if doc_user.exists
+                        else email_in.split("@")[0]
+                    )
+                    st.session_state.authenticated = True
+                    st.session_state.uid = uid
+                    st.session_state.user_email = email_in.strip()
+                    st.session_state.user_nombre = nombre
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    msg = res.get("error", {}).get("message", "Error de acceso")
+                    st.error(f"No se pudo ingresar: {msg}")
+
+        with tab_reg:
+            nombre_reg = st.text_input("Nombre y Apellido", key="reg_nombre")
+            email_reg = st.text_input("Email", key="reg_email")
+            pass_reg = st.text_input(
+                "Contraseña (mín. 6 caracteres)",
+                type="password",
+                key="reg_pass",
+            )
+            if st.button("Registrarme", use_container_width=True):
+                if not nombre_reg.strip() or len(pass_reg) < 6:
+                    st.warning("Completá tu nombre y una clave de 6+ caracteres.")
+                else:
+                    res = firebase_signup(
+                        email_reg.strip(), pass_reg, nombre_reg.strip()
+                    )
+                    if "localId" in res:
+                        st.session_state.authenticated = True
+                        st.session_state.uid = res["localId"]
+                        st.session_state.user_email = email_reg.strip()
+                        st.session_state.user_nombre = nombre_reg.strip()
+                        st.cache_data.clear()
+                        st.rerun()
+                    else:
+                        msg = res.get("error", {}).get("message", "Error")
+                        st.error(f"Error al registrar: {msg}")
     else:
-        st.sidebar.success("🟢 Sesión Activa: Alejandro")
-        if st.sidebar.button("Cerrar Sesión"):
+        st.sidebar.success(f"🟢 Piloto: {st.session_state.user_nombre}")
+        st.sidebar.caption(st.session_state.user_email)
+        if st.sidebar.button("Cerrar Sesión", use_container_width=True):
             st.session_state.authenticated = False
+            st.session_state.uid = None
+            st.session_state.user_email = None
+            st.session_state.user_nombre = None
+            st.cache_data.clear()
             st.rerun()
 
 
 # -----------------------------------------------------------------------------
-# 3. CONEXIÓN Y DATOS DE GOOGLE SHEETS
+# 3. FUNCIONES DE LECTURA Y ESCRITURA EN FIRESTORE (AISLADAS POR UID)
 # -----------------------------------------------------------------------------
-URL_PLANILLA = "https://docs.google.com/spreadsheets/d/1PQGUpbPdyaoH01jMOi5MedoVIjvJnfpVwwt9RkXSYCY/edit?gid=0#gid=0"
-
-
-@st.cache_data(ttl=600, show_spinner="Cargando bitácora desde Google Sheets...")
-def cargar_datos_bitacora():
-    """Lee el historial de vuelos desde la solapa 'Bitacora'."""
+@st.cache_data(ttl=300, show_spinner="Cargando bitácora desde Firebase...")
+def cargar_datos_bitacora(uid):
+    if not uid:
+        return pd.DataFrame()
     try:
-        conn = st.connection("gsheets", type=GSheetsConnection)
-        df = conn.read(spreadsheet=URL_PLANILLA, worksheet="Bitacora", ttl="10m")
+        docs = (
+            db.collection("usuarios")
+            .document(uid)
+            .collection("bitacora")
+            .stream()
+        )
+        registros = [d.to_dict() for d in docs]
+        if not registros:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(registros)
         if "Etapa" not in df.columns:
             df["Etapa"] = "Etapa A"
         else:
             df["Etapa"] = df["Etapa"].fillna("Etapa A").replace("", "Etapa A")
-        return df
-    except Exception as e:
-        st.error(f"Error al conectar con la hoja de Bitácora: {e}")
-        return pd.DataFrame()
 
+        if "LogNro" in df.columns:
+            df["LogNro"] = pd.to_numeric(df["LogNro"], errors="coerce")
+            df = df.sort_values("LogNro").reset_index(drop=True)
 
-@st.cache_data(ttl=600, show_spinner="Cargando banco completo de preguntas...")
-def cargar_banco_preguntas_completo():
-    """Lee el universo completo de preguntas desde Google Sheets."""
-    try:
-        conn = st.connection("gsheets", type=GSheetsConnection)
-        df_p = conn.read(
-            spreadsheet=URL_PLANILLA, worksheet="Preguntas_Trivia", ttl="10m"
-        )
-
-        banco_total = []
-        for _, fila in df_p.iterrows():
-            if pd.notna(fila.get("Pregunta")):
-                banco_total.append({
-                    "categoria": str(fila.get("Categoria", "General")),
-                    "pregunta": str(fila.get("Pregunta", "")),
-                    "opciones_orig": [
-                        str(fila.get("Opcion_A", "")),
-                        str(fila.get("Opcion_B", "")),
-                        str(fila.get("Opcion_C", "")),
-                        str(fila.get("Opcion_D", "")),
-                    ],
-                    "correcta_orig": int(fila.get("Indice_Correcta", 0)),
-                    "explicacion": str(fila.get("Explicacion", "")),
-                })
-        return banco_total
-    except Exception as e:
-        st.warning(
-            f"Aviso: No se pudieron cargar preguntas desde 'Preguntas_Trivia': {e}"
-        )
-        return []
-
-
-def guardar_vuelo_bitacora(datos_vuelo):
-    """Guarda un nuevo registro en 'Bitacora' autoincrementando 'LogNro'."""
-    try:
-        conn = st.connection("gsheets", type=GSheetsConnection)
-
-        cols_esperadas = [
+        cols_orden = [
             "LogNro",
             "Fecha",
             "Etapa",
@@ -142,51 +205,69 @@ def guardar_vuelo_bitacora(datos_vuelo):
             "Anecdotario",
             "Meteorologia",
         ]
+        cols_presentes = [c for c in cols_orden if c in df.columns]
+        otras_cols = [c for c in df.columns if c not in cols_presentes]
+        return df[cols_presentes + otras_cols]
+    except Exception as e:
+        st.error(f"Error al leer bitácora en Firebase: {e}")
+        return pd.DataFrame()
 
-        try:
-            df_bitacora = conn.read(
-                spreadsheet=URL_PLANILLA, worksheet="Bitacora", ttl="0m"
-            )
-        except Exception:
-            df_bitacora = pd.DataFrame(columns=cols_esperadas)
 
-        if not df_bitacora.empty and "LogNro" in df_bitacora.columns:
-            log_nros_validos = pd.to_numeric(
-                df_bitacora["LogNro"], errors="coerce"
-            ).dropna()
-            proximo_id = (
-                int(log_nros_validos.max()) + 1 if not log_nros_validos.empty else 1
-            )
-        else:
-            proximo_id = 1
+@st.cache_data(ttl=600, show_spinner="Cargando banco de preguntas...")
+def cargar_banco_preguntas_completo():
+    try:
+        docs = db.collection("preguntas_trivia").stream()
+        banco_total = []
+        for d in docs:
+            fila = d.to_dict()
+            if fila.get("Pregunta"):
+                banco_total.append({
+                    "categoria": str(fila.get("Categoria", "General")),
+                    "pregunta": str(fila.get("Pregunta", "")),
+                    "opciones_orig": [
+                        str(fila.get("Opcion_A", "")),
+                        str(fila.get("Opcion_B", "")),
+                        str(fila.get("Opcion_C", "")),
+                        str(fila.get("Opcion_D", "")),
+                    ],
+                    "correcta_orig": int(fila.get("Indice_Correcta", 0)),
+                    "explicacion": str(fila.get("Explicacion", "")),
+                })
+        return banco_total
+    except Exception as e:
+        st.warning(f"No se pudieron cargar preguntas desde Firebase: {e}")
+        return []
 
+
+def guardar_vuelo_bitacora(uid, datos_vuelo):
+    try:
+        ref_bitacora = (
+            db.collection("usuarios").document(uid).collection("bitacora")
+        )
+        docs = list(ref_bitacora.stream())
+        max_log = 0
+        for d in docs:
+            val = d.to_dict().get("LogNro", 0)
+            try:
+                max_log = max(max_log, int(float(val)))
+            except (ValueError, TypeError):
+                pass
+
+        proximo_id = max_log + 1
         datos_vuelo["LogNro"] = proximo_id
+        ref_bitacora.add(datos_vuelo)
 
-        df_nuevo = pd.DataFrame([datos_vuelo])
-        df_actualizado = pd.concat([df_bitacora, df_nuevo], ignore_index=True)
-
-        conn.update(
-            spreadsheet=URL_PLANILLA,
-            worksheet="Bitacora",
-            data=df_actualizado,
-        )
-        etiqueta = (
-            "Sesión de Simulador"
-            if datos_vuelo["Modelo"] == "Simulador"
-            else "Vuelo"
-        )
         st.success(
-            f"✅ ¡{etiqueta} N° {proximo_id} ({datos_vuelo['Etapa']}) registrado"
-            " exitosamente en Google Sheets!"
+            f"✅ ¡Vuelo N° {proximo_id} ({datos_vuelo['Etapa']}) guardado en tu"
+            " bitácora!"
         )
         return True
     except Exception as e:
-        st.error(f"No se pudo guardar el registro en Sheets: {e}")
+        st.error(f"No se pudo guardar el vuelo: {e}")
         return False
 
 
 def preparar_tanda_preguntas(banco_total, cantidad_tanda=15):
-    """Selecciona N preguntas al azar del banco y mezcla sus opciones."""
     if not banco_total:
         return []
 
@@ -214,28 +295,9 @@ def preparar_tanda_preguntas(banco_total, cantidad_tanda=15):
 
 
 def guardar_resultado_trivia(
-    puntaje_obtenido, puntaje_maximo, tema="Tanda Pre-vuelo C150"
+    uid, puntaje_obtenido, puntaje_maximo, tema="Tanda Pre-vuelo C150"
 ):
-    """Guarda la puntuación obtenida en la pestaña 'Historial_Trivias'."""
     try:
-        conn = st.connection("gsheets", type=GSheetsConnection)
-
-        try:
-            df_historial = conn.read(
-                spreadsheet=URL_PLANILLA, worksheet="Historial_Trivias", ttl="0m"
-            )
-        except Exception:
-            df_historial = pd.DataFrame(
-                columns=[
-                    "Fecha_Hora",
-                    "Puntaje_Obtenido",
-                    "Puntaje_Maximo",
-                    "Porcentaje_Acierto",
-                    "Estado",
-                    "Tema",
-                ]
-            )
-
         porcentaje = (
             round((puntaje_obtenido / puntaje_maximo) * 100, 1)
             if puntaje_maximo > 0
@@ -246,7 +308,7 @@ def guardar_resultado_trivia(
         elif porcentaje >= 70:
             estado = "Aprobado (Listo para briefing)"
         else:
-            estado = "Repasar Manual con Juan"
+            estado = "Repasar Manual con Instructor"
 
         nuevo_registro = {
             "Fecha_Hora": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -257,99 +319,28 @@ def guardar_resultado_trivia(
             "Tema": tema,
         }
 
-        df_actualizado = pd.concat(
-            [df_historial, pd.DataFrame([nuevo_registro])], ignore_index=True
-        )
-        conn.update(
-            spreadsheet=URL_PLANILLA,
-            worksheet="Historial_Trivias",
-            data=df_actualizado,
-        )
-        st.success(
-            "✅ ¡Puntaje registrado exitosamente en tu pestaña 'Historial_Trivias'!"
-        )
+        db.collection("usuarios").document(uid).collection(
+            "historial_trivias"
+        ).add(nuevo_registro)
+        st.success("✅ ¡Puntaje guardado en tu historial personal!")
     except Exception as e:
-        st.error(f"No se pudo guardar el puntaje en Sheets: {e}")
+        st.error(f"No se pudo guardar el puntaje: {e}")
 
 
-def guardar_autoevaluacion_completa(datos_dict):
-    """Guarda las 16 maniobras en la pestaña 'Autoevaluacion_Maniobras'."""
+def guardar_autoevaluacion_completa(uid, datos_dict):
     try:
-        conn = st.connection("gsheets", type=GSheetsConnection)
-
-        cols_esperadas = [
-            "Fecha_Hora",
-            "Ascensos",
-            "Vuelo_Recto_Nivelado",
-            "Virajes_Suaves_Medios_Escarpados_Ascenso",
-            "Planeos_Normales",
-            "Virajes_en_Planeo",
-            "Deslizamiento",
-            "Coordinacion_Eje",
-            "Cambio_Velocidades_Vuelo_Lento",
-            "Perdida_Aproximacion",
-            "Maniobras_Referencias_Terrestres",
-            "Giros_Alrededor_Punto",
-            "Virajes_S_Camino",
-            "Ocho_Pilones",
-            "Aproximaciones_90_180_360",
-            "Aterrizajes_Viento_Cruzado",
-            "Simulacion_Emergencia",
-        ]
-
-        try:
-            df_eval = conn.read(
-                spreadsheet=URL_PLANILLA,
-                worksheet="Autoevaluacion_Maniobras",
-                ttl="0m",
-            )
-        except Exception:
-            df_eval = pd.DataFrame(columns=cols_esperadas)
-
         datos_dict["Fecha_Hora"] = datetime.datetime.now().strftime(
             "%Y-%m-%d %H:%M"
         )
-
-        df_actualizado = pd.concat(
-            [df_eval, pd.DataFrame([datos_dict])], ignore_index=True
-        )
-        conn.update(
-            spreadsheet=URL_PLANILLA,
-            worksheet="Autoevaluacion_Maniobras",
-            data=df_actualizado,
-        )
-        st.success(
-            "✅ ¡Matriz de Maniobras PPA registrada con éxito en Google Sheets!"
-        )
+        db.collection("usuarios").document(uid).collection(
+            "autoevaluacion_maniobras"
+        ).add(datos_dict)
+        st.success("✅ ¡Matriz de Maniobras PPA guardada en tu cuenta!")
     except Exception as e:
-        st.error(
-            f"No se pudo guardar la autoevaluación. Verificá la solapa"
-            f" 'Autoevaluacion_Maniobras'. Error: {e}"
-        )
+        st.error(f"No se pudo guardar la autoevaluación: {e}")
 
 
-def detectar_filas_simulador(df):
-    """Devuelve una Serie booleana indicando qué registros son de Simulador."""
-    if df.empty:
-        return pd.Series(dtype=bool)
-    por_modelo = (
-        df["Modelo"].astype(str).str.strip().str.lower() == "simulador"
-        if "Modelo" in df.columns
-        else False
-    )
-    por_matricula = (
-        df["Aeronave"].astype(str).str.strip().str.upper() == "LV-RPN"
-        if "Aeronave" in df.columns
-        else False
-    )
-    return por_modelo | por_matricula
-
-
-# Carga inicial protegida por caché
-df_existente = cargar_datos_bitacora()
-BANCO_COMPLETO = cargar_banco_preguntas_completo()
-
-# Flota oficial del CUA + Simulador (LV-RPN)
+# Flota oficial del CUA
 FLOTA_CUA = {
     "LV-LGF (Cessna 150)": {"modelo": "Cessna 150", "mat": "LV-LGF"},
     "LV-JPK (Cessna 150)": {"modelo": "Cessna 150", "mat": "LV-JPK"},
@@ -359,92 +350,26 @@ FLOTA_CUA = {
     "LV-OEE (Cessna 152)": {"modelo": "Cessna 152", "mat": "LV-OEE"},
     "LV-IKE (Cessna 172)": {"modelo": "Cessna 172", "mat": "LV-IKE"},
     "LV-S042 (Tecnam)": {"modelo": "Tecnam P92", "mat": "LV-S042"},
-    "LV-RPN (Simulador)": {"modelo": "Simulador", "mat": "LV-RPN"},
     "Otro / Avión Visitante": {"modelo": "Otro", "mat": "LV-"},
 }
 
-# Lista de 16 Maniobras Oficiales PPA ANAC
 LISTA_MANIOBRAS = [
-    (
-        "Ascensos",
-        "Velocidad de máx. ángulo (VX), máx. régimen (VY) y ascenso normal.",
-        "Ascensos",
-    ),
-    (
-        "Vuelo recto y nivelado",
-        "Mantención de altitud, rumbo y actitud.",
-        "Vuelo_Recto_Nivelado",
-    ),
-    (
-        "Virajes",
-        "Suaves (15°), medios (30°), escarpados (45°+) y virajes en ascenso.",
-        "Virajes_Suaves_Medios_Escarpados_Ascenso",
-    ),
-    (
-        "Planeos normales",
-        "Velocidad de mejor planeo (70 MPH) y compensación.",
-        "Planeos_Normales",
-    ),
-    (
-        "Virajes en planeo",
-        "Mantenimiento de velocidad y actitud sin motor.",
-        "Virajes_en_Planeo",
-    ),
-    (
-        "Deslizamiento",
-        "Deslizamiento con alerón y timón opuesto.",
-        "Deslizamiento",
-    ),
-    (
-        "Coordinación sobre el eje",
-        "Uso correcto de guiñada adversa y bola centrada.",
-        "Coordinacion_Eje",
-    ),
-    (
-        "Cambio de velocidades & vuelo lento",
-        "Línea de vuelo y vuelo lento al límite de pérdida.",
-        "Cambio_Velocidades_Vuelo_Lento",
-    ),
-    (
-        "Pérdida y aproximación a la pérdida",
-        "Recuperación con y sin motor / con y sin flaps.",
-        "Perdida_Aproximacion",
-    ),
-    (
-        "Maniobras con referencias terrestres",
-        "División de atención fuera de cabina.",
-        "Maniobras_Referencias_Terrestres",
-    ),
-    (
-        "Giros alrededor de un punto",
-        "Corrección de deriva por viento.",
-        "Giros_Alrededor_Punto",
-    ),
-    (
-        "Virajes en 'S' a través de un camino",
-        "Igualdad de arcos sobre eje lineal.",
-        "Virajes_S_Camino",
-    ),
-    (
-        "Ocho alrededor de pilones",
-        "Maniobra de precisión y altitud.",
-        "Ocho_Pilones",
-    ),
-    (
-        "Aproximaciones",
-        "Circuitos de aproximación de 90°, 180° y 360°.",
-        "Aproximaciones_90_180_360",
-    ),
-    (
-        "Aterrizajes",
-        "Toma normal y viento cruzado (alineación y ala baja).",
-        "Aterrizajes_Viento_Cruzado",
-    ),
-    (
-        "Simulación de emergencia",
-        "Falla de motor en vuelo, campo apto y memoria.",
-        "Simulacion_Emergencia",
-    ),
+    ("Ascensos", "Velocidad de máx. ángulo (VX), máx. régimen (VY) y ascenso normal.", "Ascensos"),
+    ("Vuelo recto y nivelado", "Mantención de altitud, rumbo y actitud.", "Vuelo_Recto_Nivelado"),
+    ("Virajes", "Suaves (15°), medios (30°), escarpados (45°+) y virajes en ascenso.", "Virajes_Suaves_Medios_Escarpados_Ascenso"),
+    ("Planeos normales", "Velocidad de mejor planeo (70 MPH) y compensación.", "Planeos_Normales"),
+    ("Virajes en planeo", "Mantenimiento de velocidad y actitud sin motor.", "Virajes_en_Planeo"),
+    ("Deslizamiento", "Deslizamiento con alerón y timón opuesto.", "Deslizamiento"),
+    ("Coordinación sobre el eje", "Uso correcto de guiñada adversa y bola centrada.", "Coordinacion_Eje"),
+    ("Cambio de velocidades & vuelo lento", "Línea de vuelo y vuelo lento al límite de pérdida.", "Cambio_Velocidades_Vuelo_Lento"),
+    ("Pérdida y aproximación a la pérdida", "Recuperación con y sin motor / con y sin flaps.", "Perdida_Aproximacion"),
+    ("Maniobras con referencias terrestres", "División de atención fuera de cabina.", "Maniobras_Referencias_Terrestres"),
+    ("Giros alrededor de un punto", "Corrección de deriva por viento.", "Giros_Alrededor_Punto"),
+    ("Virajes en 'S' a través de un camino", "Igualdad de arcos sobre eje lineal.", "Virajes_S_Camino"),
+    ("Ocho alrededor de pilones", "Maniobra de precisión y altitud.", "Ocho_Pilones"),
+    ("Aproximaciones", "Circuitos de aproximación de 90°, 180° y 360°.", "Aproximaciones_90_180_360"),
+    ("Aterrizajes", "Toma normal y viento cruzado (alineación y ala baja).", "Aterrizajes_Viento_Cruzado"),
+    ("Simulación de emergencia", "Falla de motor en vuelo, campo apto y memoria.", "Simulacion_Emergencia"),
 ]
 
 OPCIONES_CALIFICACION = ["N/A"] + [str(n) for n in range(1, 11)]
@@ -458,7 +383,7 @@ st.sidebar.markdown(
 )
 st.sidebar.title("Navegación Piloteare")
 
-if st.sidebar.button("🔄 Refrescar Datos de Sheets"):
+if st.sidebar.button("🔄 Refrescar Datos"):
     st.cache_data.clear()
     st.rerun()
 
@@ -467,35 +392,32 @@ opcion_menu = st.sidebar.radio(
     ["📝 Registrar Vuelo", "📊 Ver Bitácora", "🎮 Trivia & Progreso"],
 )
 
-login()
+login_sidebar()
+
+df_existente = (
+    cargar_datos_bitacora(st.session_state.uid)
+    if st.session_state.authenticated
+    else pd.DataFrame()
+)
+BANCO_COMPLETO = cargar_banco_preguntas_completo()
 
 # -----------------------------------------------------------------------------
-# SECCIÓN 1: REGISTRAR NUEVO VUELO O SESIÓN DE SIMULADOR
+# SECCIÓN 1: REGISTRAR NUEVO VUELO
 # -----------------------------------------------------------------------------
 if opcion_menu == "📝 Registrar Vuelo":
-    st.header("📝 Registrar Nuevo Vuelo / Simulador (Formato Libro Azul CUA)")
+    st.header("📝 Registrar Nuevo Vuelo (Formato Libro Azul CUA)")
 
-    st.subheader("💵 Cotización & Calculadora de Hora")
+    st.subheader("💵 Cotización & Calculadora de Hora de Vuelo")
     col_cot1, col_cot2, col_cot3 = st.columns(3)
 
     with col_cot1:
         tipo_cambio_usd = st.number_input(
-            "Cotización Dólar (ARS/USD)",
-            min_value=1.0,
-            value=1530.0,
-            step=10.0,
-            help="Cotización fijada por defecto en $1.530 (modificable).",
+            "Cotización Dólar (ARS/USD)", min_value=1.0, value=1530.0, step=10.0
         )
-
     with col_cot2:
         costo_hora_ars = st.number_input(
-            "Valor Hora Avión / Simulador (ARS)",
-            min_value=0,
-            value=235000,
-            step=1000,
-            help="Ajustá este valor si el turno es de simulador (LV-RPN).",
+            "Valor Hora de Vuelo (ARS)", min_value=0, value=235000, step=1000
         )
-
     with col_cot3:
         costo_hora_usd = round(costo_hora_ars / tipo_cambio_usd, 2)
         st.metric(
@@ -508,38 +430,30 @@ if opcion_menu == "📝 Registrar Vuelo":
 
     if not st.session_state.authenticated:
         st.warning(
-            "🔒 Esta sección está protegida. Por favor, iniciá sesión en la barra"
-            " lateral para registrar vuelos o sesiones de simulador."
+            "🔒 Iniciá sesión o creá tu cuenta en la barra lateral para"
+            " registrar vuelos en tu bitácora personal."
         )
     else:
         with st.form("vuelo_oficial_form", clear_on_submit=True):
             col1, col2, col3 = st.columns(3)
 
             with col1:
-                fecha_vuelo = st.date_input("Fecha", datetime.date.today())
+                fecha_vuelo = st.date_input("Fecha de Vuelo", datetime.date.today())
                 etapa_vuelo = st.selectbox(
-                    "Etapa del Libro Azul",
-                    ["Etapa B", "Etapa A"],
-                    index=0,
-                    help="El simulador LV-RPN corresponde a Etapa B.",
+                    "Etapa del Libro Azul", ["Etapa B", "Etapa A"], index=0
                 )
                 instructor = st.text_input(
                     "Instructor a Cargo", value="Juan Cruz Arrascaeta"
                 )
                 avion_sel = st.selectbox(
-                    "Aeronave / Simulador CUA",
-                    list(FLOTA_CUA.keys()),
-                    index=8,
-                    help="Seleccioná LV-RPN (Simulador) para entrenamientos en tierra.",
+                    "Aeronave del CUA", list(FLOTA_CUA.keys()), index=3
                 )
 
             with col2:
-                hora_salida = st.time_input("Hora Salida / Inicio", datetime.time(12, 0))
-                hora_llegada = st.time_input("Hora Llegada / Fin", datetime.time(13, 0))
+                hora_salida = st.time_input("Hora Salida", datetime.time(12, 0))
+                hora_llegada = st.time_input("Hora Llegada", datetime.time(12, 48))
                 aterrizajes = st.number_input(
-                    "Aterrizajes Realizados (0 si es Simulador)",
-                    min_value=0,
-                    value=0,
+                    "Aterrizajes Realizados", min_value=1, value=1
                 )
 
             with col3:
@@ -547,7 +461,7 @@ if opcion_menu == "📝 Registrar Vuelo":
                     "Horas Doble Comando (DC)",
                     min_value=0.0,
                     max_value=5.0,
-                    value=1.0,
+                    value=0.8,
                     step=0.1,
                 )
                 horas_vs = st.number_input(
@@ -566,26 +480,18 @@ if opcion_menu == "📝 Registrar Vuelo":
 
             st.markdown("---")
             leccion = st.text_area(
-                "Detalle de la Lección / Maniobras Realizadas",
-                value=(
-                    "Entrenamiento en Simulador (LV-RPN) - Etapa B. Procedimientos"
-                    " básicos por instrumentos, radionavegación y emergencias."
-                ),
+                "Detalle de la Lección / Maniobras Realizadas", value=""
             )
             anecdotario = st.text_area(
-                "Anecdotario / Sensaciones Personales",
-                value="Primera sesión en simulador LV-RPN.",
+                "Anecdotario / Sensaciones Personales", value=""
             )
             meteorologia = st.text_input(
-                "Meteorología / Pista en Uso / Condiciones",
-                value="Simulador - Condiciones configuradas en cabina",
+                "Meteorología / Pista en Uso",
+                value="Viento 8 nudos del Este. Pista 35",
             )
 
-            btn_guardar = st.form_submit_button("💾 Guardar en Bitácora Digital")
-
-            if btn_guardar:
+            if st.form_submit_button("💾 Guardar Vuelo en Bitácora Digital"):
                 info_aeronave = FLOTA_CUA[avion_sel]
-
                 nuevo_vuelo_data = {
                     "Fecha": fecha_vuelo.strftime("%Y-%m-%d"),
                     "Etapa": etapa_vuelo,
@@ -604,42 +510,33 @@ if opcion_menu == "📝 Registrar Vuelo":
                     "Anecdotario": anecdotario,
                     "Meteorologia": meteorologia,
                 }
-
-                if guardar_vuelo_bitacora(nuevo_vuelo_data):
+                if guardar_vuelo_bitacora(st.session_state.uid, nuevo_vuelo_data):
                     st.cache_data.clear()
 
 # -----------------------------------------------------------------------------
-# SECCIÓN 2: VER BITÁCORA HISTÓRICA (FILTRADA + DETALLE DE FILA SELECCIONADA)
+# SECCIÓN 2: VER BITÁCORA HISTÓRICA (PRIVADA POR PILOTO)
 # -----------------------------------------------------------------------------
 elif opcion_menu == "📊 Ver Bitácora":
-    st.header("📊 Libro de Vuelo Digital (Historial Registrado)")
+    st.header("📊 Libro de Vuelo Digital (Historial Personal)")
 
-    if not df_existente.empty:
-        col_f1, col_f2 = st.columns([2, 2])
+    if not st.session_state.authenticated:
+        st.info("🔒 Iniciá sesión en la barra lateral para ver tu bitácora.")
+    elif not df_existente.empty:
+        col_f1, _ = st.columns([2, 2])
         with col_f1:
             filtro_etapa = st.multiselect(
                 "Filtrar por Etapa:",
                 options=["Etapa A", "Etapa B"],
                 default=["Etapa A", "Etapa B"],
             )
-        with col_f2:
-            filtro_tipo = st.multiselect(
-                "Filtrar por Tipo:",
-                options=["Avión", "Simulador"],
-                default=["Avión", "Simulador"],
-            )
-
-        es_sim_df = detectar_filas_simulador(df_existente)
-        tipo_serie = es_sim_df.map({True: "Simulador", False: "Avión"})
 
         df_mostrar = df_existente[
             df_existente["Etapa"].isin(filtro_etapa)
-            & tipo_serie.isin(filtro_tipo)
         ].reset_index(drop=True)
 
         st.info(
             "💡 **Tip:** Hacé clic en la casilla o en cualquier fila de la tabla"
-            " para ver arriba la tarjeta completa con el detalle del registro."
+            " para ver arriba la tarjeta completa con el detalle del vuelo."
         )
 
         contenedor_detalle = st.empty()
@@ -651,9 +548,7 @@ elif opcion_menu == "📊 Ver Bitácora":
             selection_mode="single-row",
             column_config={
                 "Leccion": st.column_config.TextColumn(
-                    "Lección / Detalle",
-                    help="Detalle completo de maniobras realizadas",
-                    width="large",
+                    "Lección / Detalle", width="large"
                 ),
                 "Anecdotario": st.column_config.TextColumn(
                     "Anecdotario", width="medium"
@@ -666,17 +561,10 @@ elif opcion_menu == "📊 Ver Bitácora":
         if filas_seleccionadas:
             idx_fila = filas_seleccionadas[0]
             vuelo = df_mostrar.iloc[idx_fila]
-            es_sim_fila = (
-                str(vuelo.get("Modelo", "")).strip().lower() == "simulador"
-                or str(vuelo.get("Aeronave", "")).strip().upper() == "LV-RPN"
-            )
-            icono_cab = "🕹️" if es_sim_fila else "🔍"
-            titulo_tipo = "Sesión Simulador" if es_sim_fila else "Vuelo"
 
             with contenedor_detalle.container(border=True):
                 st.subheader(
-                    f"{icono_cab} Detalle de {titulo_tipo} N°"
-                    f" {vuelo.get('LogNro', idx_fila + 1)} —"
+                    f"🔍 Detalle del Vuelo N° {vuelo.get('LogNro', idx_fila + 1)} —"
                     f" {vuelo.get('Fecha', 'S/D')} ({vuelo.get('Etapa', 'Etapa A')})"
                 )
 
@@ -685,28 +573,21 @@ elif opcion_menu == "📊 Ver Bitácora":
                 aeronave_txt = f"{vuelo.get('Aeronave', 'N/A')}" + (
                     f" ({modelo_txt})" if pd.notna(modelo_txt) and modelo_txt else ""
                 )
-                c1.markdown(f"**✈️ Equipo:** {aeronave_txt}")
+                c1.markdown(f"**✈️ Aeronave:** {aeronave_txt}")
                 c2.markdown(f"**👨‍✈️ Instructor:** {vuelo.get('Instructor', 'N/A')}")
                 c3.markdown(
                     f"**⏱️ Horario:** {vuelo.get('Hora_Salida', '--')} a"
                     f" {vuelo.get('Hora_Llegada', '--')}"
                 )
-                c4.markdown(
-                    f"**🛬 Aterrizajes:** {vuelo.get('Aterrizajes', 'N/A')}"
-                )
+                c4.markdown(f"**🛬 Aterrizajes:** {vuelo.get('Aterrizajes', 'N/A')}")
 
                 c5, c6, c7, c8 = st.columns(4)
                 c5.markdown(f"**⏱️ Horas DC:** {vuelo.get('Horas_DC', 0)} hs")
                 c6.markdown(f"**⏱️ Horas VS:** {vuelo.get('Horas_VS', 0)} hs")
-                c7.markdown(
-                    f"**⏱️ Total Sesión:** {vuelo.get('Horas_Totales', 0)} hs"
-                )
-                c8.markdown(
-                    f"**🌤️ Condiciones:** {vuelo.get('Meteorologia', 'N/A')}"
-                )
+                c7.markdown(f"**⏱️ Total Vuelo:** {vuelo.get('Horas_Totales', 0)} hs")
+                c8.markdown(f"**🌤️ Meteorología:** {vuelo.get('Meteorologia', 'N/A')}")
 
                 st.markdown("---")
-
                 c9, c10 = st.columns(2)
                 c9.markdown(
                     f"**💰 Costo ARS:**"
@@ -718,14 +599,12 @@ elif opcion_menu == "📊 Ver Bitácora":
                 )
 
                 st.markdown("---")
-
                 st.markdown("### 📝 Lección / Maniobras Realizadas")
                 st.write(vuelo.get("Leccion", "Sin detalle registrado."))
-
                 st.markdown("### 📖 Anecdotario & Sensaciones")
                 st.write(vuelo.get("Anecdotario", "Sin anécdotas registradas."))
     else:
-        st.warning("No se encontraron vuelos o no se pudo sincronizar con Sheets.")
+        st.info("Aún no tenés vuelos registrados en tu bitácora.")
 
 # -----------------------------------------------------------------------------
 # SECCIÓN 3: TRIVIA, PROGRESO Y MODO AMIGOS
@@ -737,204 +616,107 @@ elif opcion_menu == "🎮 Trivia & Progreso":
         "👥 Trivia Desafío & Amigos (Casual)",
     ])
 
-    # --- TAB 1: PROGRESO DE HORAS (AVIÓN VS SIMULADOR), COSTO Y MANIOBRAS ---
+    # --- TAB 1: PROGRESO DE HORAS & MATRIZ DE MANIOBRAS ---
     with tab1:
-        st.header("📊 Avance hacia la Licencia PPA (Mínimo ANAC: 40 hs reales)")
+        st.header("📊 Avance hacia la Licencia PPA (Mínimo ANAC: 40 hs)")
 
-        HORAS_OBJETIVO = 40.0
-        if not df_existente.empty and "Horas_Totales" in df_existente.columns:
-            es_sim = detectar_filas_simulador(df_existente)
-            df_avion = df_existente[~es_sim]
-            df_sim = df_existente[es_sim]
-
-            # Horas válidas para las 40 hs ANAC (solo avión real)
-            horas_dc = (
-                pd.to_numeric(df_avion.get("Horas_DC"), errors="coerce")
-                .dropna()
-                .sum()
-            )
-            horas_vs = (
-                pd.to_numeric(df_avion.get("Horas_VS"), errors="coerce")
-                .dropna()
-                .sum()
-            )
-            horas_totales = (
-                pd.to_numeric(df_avion.get("Horas_Totales"), errors="coerce")
-                .dropna()
-                .sum()
-            )
-            hs_etapa_a = (
-                pd.to_numeric(
-                    df_avion[df_avion["Etapa"] == "Etapa A"]["Horas_Totales"],
-                    errors="coerce",
-                )
-                .dropna()
-                .sum()
-            )
-            hs_etapa_b = (
-                pd.to_numeric(
-                    df_avion[df_avion["Etapa"] == "Etapa B"]["Horas_Totales"],
-                    errors="coerce",
-                )
-                .dropna()
-                .sum()
-            )
-
-            # Horas de simulador LV-RPN (separadas)
-            horas_simulador = (
-                pd.to_numeric(df_sim.get("Horas_Totales"), errors="coerce")
-                .dropna()
-                .sum()
-            )
-            sesiones_simulador = len(df_sim)
-
-            # Inversión económica total (Avión + Simulador)
-            costo_total_ars = (
-                pd.to_numeric(df_existente.get("Costo_ARS"), errors="coerce")
-                .dropna()
-                .sum()
-            )
-            costo_total_usd = (
-                pd.to_numeric(df_existente.get("Costo_USD"), errors="coerce")
-                .dropna()
-                .sum()
-            )
+        if not st.session_state.authenticated:
+            st.info("🔒 Iniciá sesión para ver tus estadísticas de horas PPA.")
         else:
-            horas_dc, horas_vs, horas_totales = 14.2, 0.0, 14.2
-            hs_etapa_a, hs_etapa_b = 13.4, 0.8
-            horas_simulador, sesiones_simulador = 0.0, 0
-            costo_total_ars, costo_total_usd = 0, 0.0
-
-        porcentaje = min(1.0, horas_totales / HORAS_OBJETIVO)
-
-        r1c1, r1c2, r1c3, r1c4 = st.columns(4)
-        r1c1.metric(
-            "Horas Reales PPA (Avión)",
-            f"{horas_totales:.1f} hs",
-            delta=f"-{max(0.0, HORAS_OBJETIVO - horas_totales):.1f} hs para 40 hs",
-        )
-        r1c2.metric("Horas Etapa A (Avión)", f"{hs_etapa_a:.1f} hs")
-        r1c3.metric("Horas Etapa B (Avión)", f"{hs_etapa_b:.1f} hs")
-        r1c4.metric(
-            "🕹️ Simulador (LV-RPN)",
-            f"{horas_simulador:.1f} hs",
-            delta=f"{sesiones_simulador} sesiones",
-            delta_color="off",
-        )
-
-        r2c1, r2c2, r2c3, r2c4 = st.columns(4)
-        r2c1.metric("Doble Comando (DC Avión)", f"{horas_dc:.1f} hs")
-        r2c2.metric("Solo (VS Avión)", f"{horas_vs:.1f} hs")
-        r2c3.metric("Gasto Total ARS", f"${costo_total_ars:,.0f}")
-        r2c4.metric("Gasto Total USD", f"USD {costo_total_usd:,.2f}")
-
-        st.subheader("Barra del Curso (Horas Reales de Vuelo)")
-        st.progress(porcentaje)
-        st.caption(
-            f"🚀 Completaste el **{porcentaje * 100:.1f}%** de las 40 horas"
-            " reglamentarias en aeronave (sin contar simulador)."
-        )
-
-        st.markdown("---")
-        st.subheader("🎯 Matriz de Autoevaluación de Maniobras PPA (16 Maniobras)")
-        st.caption(
-            "Cambiá a una nota del **1 al 10** únicamente las maniobras que"
-            " practicaste en el vuelo o simulador de hoy (las no practicadas"
-            " déjalas en **'N/A'**)."
-        )
-
-        df_matriz_init = pd.DataFrame({
-            "Maniobra PPA": [m[0] for m in LISTA_MANIOBRAS],
-            "Detalle de Maniobra": [m[1] for m in LISTA_MANIOBRAS],
-            "Calificación": ["N/A"] * len(LISTA_MANIOBRAS),
-        })
-
-        matriz_editada = st.data_editor(
-            df_matriz_init,
-            column_config={
-                "Maniobra PPA": st.column_config.TextColumn(disabled=True),
-                "Detalle de Maniobra": st.column_config.TextColumn(disabled=True),
-                "Calificación": st.column_config.SelectboxColumn(
-                    "Calificación",
-                    options=OPCIONES_CALIFICACION,
-                    required=True,
-                    help=(
-                        "Elegí N/A si no la practicaste hoy, o asigná nota del 1 al"
-                        " 10"
-                    ),
-                ),
-            },
-            use_container_width=True,
-            hide_index=True,
-            key="editor_matriz_maniobras_v2",
-        )
-
-        if st.button("💾 Guardar Matriz de Maniobras en Google Sheets"):
-            if not st.session_state.authenticated:
-                st.warning(
-                    "🔒 Iniciá sesión en la barra lateral para guardar tu"
-                    " autoevaluación."
-                )
+            HORAS_OBJETIVO = 40.0
+            if not df_existente.empty and "Horas_Totales" in df_existente.columns:
+                horas_dc = pd.to_numeric(df_existente.get("Horas_DC"), errors="coerce").dropna().sum()
+                horas_vs = pd.to_numeric(df_existente.get("Horas_VS"), errors="coerce").dropna().sum()
+                horas_totales = pd.to_numeric(df_existente.get("Horas_Totales"), errors="coerce").dropna().sum()
+                hs_etapa_a = pd.to_numeric(df_existente[df_existente["Etapa"] == "Etapa A"]["Horas_Totales"], errors="coerce").dropna().sum()
+                hs_etapa_b = pd.to_numeric(df_existente[df_existente["Etapa"] == "Etapa B"]["Horas_Totales"], errors="coerce").dropna().sum()
+                vuelos_contados = len(df_existente)
+                costo_total_ars = pd.to_numeric(df_existente.get("Costo_ARS"), errors="coerce").dropna().sum()
+                costo_total_usd = pd.to_numeric(df_existente.get("Costo_USD"), errors="coerce").dropna().sum()
             else:
-                dict_a_guardar = {}
-                for idx, m in enumerate(LISTA_MANIOBRAS):
-                    clave_col = m[2]
-                    nota_sel = matriz_editada.iloc[idx]["Calificación"]
-                    dict_a_guardar[clave_col] = nota_sel
+                horas_dc = horas_vs = horas_totales = hs_etapa_a = hs_etapa_b = 0.0
+                vuelos_contados = 0
+                costo_total_ars = costo_total_usd = 0.0
 
-                guardar_autoevaluacion_completa(dict_a_guardar)
-                st.cache_data.clear()
+            porcentaje = min(1.0, horas_totales / HORAS_OBJETIVO)
 
-        st.markdown("---")
-        st.subheader("📈 Historial Registrado de Maniobras")
-        try:
-            conn = st.connection("gsheets", type=GSheetsConnection)
-            df_m = conn.read(
-                spreadsheet=URL_PLANILLA,
-                worksheet="Autoevaluacion_Maniobras",
-                ttl="10m",
+            r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+            r1c1.metric("Horas Totales", f"{horas_totales:.1f} hs", delta=f"-{max(0.0, HORAS_OBJETIVO - horas_totales):.1f} hs para 40 hs")
+            r1c2.metric("Horas Etapa A", f"{hs_etapa_a:.1f} hs")
+            r1c3.metric("Horas Etapa B", f"{hs_etapa_b:.1f} hs")
+            r1c4.metric("Vuelos Registrados", f"{vuelos_contados}")
+
+            r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+            r2c1.metric("Doble Comando (DC)", f"{horas_dc:.1f} hs")
+            r2c2.metric("Solo (VS)", f"{horas_vs:.1f} hs")
+            r2c3.metric("Gasto Total ARS", f"${costo_total_ars:,.0f}")
+            r2c4.metric("Gasto Total USD", f"USD {costo_total_usd:,.2f}")
+
+            st.subheader("Barra del Curso")
+            st.progress(porcentaje)
+            st.caption(f"🚀 Completaste el **{porcentaje * 100:.1f}%** de las 40 horas reglamentarias de vuelo.")
+
+            st.markdown("---")
+            st.subheader("🎯 Matriz de Autoevaluación de Maniobras PPA (16 Maniobras)")
+            df_matriz_init = pd.DataFrame({
+                "Maniobra PPA": [m[0] for m in LISTA_MANIOBRAS],
+                "Detalle de Maniobra": [m[1] for m in LISTA_MANIOBRAS],
+                "Calificación": ["N/A"] * len(LISTA_MANIOBRAS),
+            })
+
+            matriz_editada = st.data_editor(
+                df_matriz_init,
+                column_config={
+                    "Maniobra PPA": st.column_config.TextColumn(disabled=True),
+                    "Detalle de Maniobra": st.column_config.TextColumn(disabled=True),
+                    "Calificación": st.column_config.SelectboxColumn(
+                        "Calificación", options=OPCIONES_CALIFICACION, required=True
+                    ),
+                },
+                use_container_width=True,
+                hide_index=True,
+                key="editor_matriz_maniobras_v2",
             )
-            if not df_m.empty:
-                st.dataframe(df_m, use_container_width=True)
+
+            if st.button("💾 Guardar Matriz de Maniobras"):
+                dict_a_guardar = {
+                    m[2]: matriz_editada.iloc[idx]["Calificación"]
+                    for idx, m in enumerate(LISTA_MANIOBRAS)
+                }
+                guardar_autoevaluacion_completa(st.session_state.uid, dict_a_guardar)
+
+            st.markdown("---")
+            st.subheader("📈 Tu Historial de Maniobras")
+            docs_m = (
+                db.collection("usuarios")
+                .document(st.session_state.uid)
+                .collection("autoevaluacion_maniobras")
+                .stream()
+            )
+            lista_m = [d.to_dict() for d in docs_m]
+            if lista_m:
+                st.dataframe(pd.DataFrame(lista_m), use_container_width=True)
             else:
                 st.caption("Aún no registraste ninguna autoevaluación de maniobras.")
-        except Exception:
-            st.caption("Aún no registraste ninguna autoevaluación de maniobras.")
 
     # --- TAB 2: TRIVIA OFICIAL ---
     with tab2:
         st.header("🧠 Examen Teórico Personal")
-        st.write(
-            "Modo oficial de entrenamiento personal con registro en tu historial."
-        )
-
         if not BANCO_COMPLETO:
-            st.warning(
-                "No se cargaron preguntas desde la solapa 'Preguntas_Trivia' de"
-                " Sheets."
-            )
+            st.warning("No se cargaron preguntas desde Firebase.")
         else:
             col_cfg1, col_cfg2 = st.columns([2, 2])
             with col_cfg1:
-                tanda_sel = st.selectbox(
-                    "Seleccioná la cantidad de preguntas:", [15, 10, 20], index=0
-                )
+                tanda_sel = st.selectbox("Seleccioná la cantidad de preguntas:", [15, 10, 20], index=0)
             with col_cfg2:
                 if st.button("🎲 Generar Tanda Oficial"):
-                    st.session_state.tanda_actual = preparar_tanda_preguntas(
-                        BANCO_COMPLETO, tanda_sel
-                    )
+                    st.session_state.tanda_actual = preparar_tanda_preguntas(BANCO_COMPLETO, tanda_sel)
                     st.session_state.score = 0
                     st.session_state.respondidas = set()
                     st.rerun()
 
-            if (
-                "tanda_actual" not in st.session_state
-                or not st.session_state.tanda_actual
-            ):
-                st.session_state.tanda_actual = preparar_tanda_preguntas(
-                    BANCO_COMPLETO, tanda_sel
-                )
+            if "tanda_actual" not in st.session_state or not st.session_state.tanda_actual:
+                st.session_state.tanda_actual = preparar_tanda_preguntas(BANCO_COMPLETO, tanda_sel)
                 st.session_state.score = 0
                 st.session_state.respondidas = set()
 
@@ -944,252 +726,113 @@ elif opcion_menu == "🎮 Trivia & Progreso":
             progreso_quiz = cant_respondidas / cant_totales if cant_totales > 0 else 0
 
             st.markdown("---")
-
             col_s1, col_s2 = st.columns([3, 1])
             with col_s1:
-                st.markdown(
-                    f"**Progreso:** {cant_respondidas} de {cant_totales} preguntas"
-                    f" ({progreso_quiz*100:.1f}%)"
-                )
+                st.markdown(f"**Progreso:** {cant_respondidas} de {cant_totales} preguntas ({progreso_quiz*100:.1f}%)")
                 st.progress(progreso_quiz)
             with col_s2:
                 st.subheader(f"🏆 Score: {st.session_state.score} pts")
-
             st.markdown("---")
 
             for idx, q in enumerate(preguntas_activas):
                 esta_respondida = idx in st.session_state.respondidas
-                marca_estado = (
-                    "✅ **[RESPONDIDA]**" if esta_respondida else "⏳ [PENDIENTE]"
-                )
-
-                st.markdown(
-                    f"##### ❓ Pregunta {idx + 1} [{q['categoria']}] {marca_estado}:"
-                    f" {q['pregunta']}"
-                )
-
-                opcion_sel = st.radio(
-                    "Seleccioná tu respuesta:",
-                    q["opciones"],
-                    key=f"q_tanda_{idx}",
-                    disabled=esta_respondida,
-                )
+                marca_estado = "✅ **[RESPONDIDA]**" if esta_respondida else "⏳ [PENDIENTE]"
+                st.markdown(f"##### ❓ Pregunta {idx + 1} [{q['categoria']}] {marca_estado}: {q['pregunta']}")
+                opcion_sel = st.radio("Seleccioná tu respuesta:", q["opciones"], key=f"q_tanda_{idx}", disabled=esta_respondida)
 
                 if not esta_respondida:
                     if st.button("Confirmar Respuesta", key=f"btn_tanda_{idx}"):
                         idx_sel = q["opciones"].index(opcion_sel)
                         st.session_state.respondidas.add(idx)
-
                         if idx_sel == q["correcta"]:
                             st.session_state.score += 10
-                            st.success(f"¡Correcto! +10 pts 👏  \n*{q['explicacion']}*")
-                        else:
-                            st.error(
-                                f"Incorrecto 😅. La opción correcta era:"
-                                f" **{q['opciones'][q['correcta']]}** \n*{q['explicacion']}*"
-                            )
                         st.rerun()
                 else:
-                    st.info("Esta pregunta ya fue respondida.")
-
+                    st.info(f"Opción correcta: **{q['opciones'][q['correcta']]}** — *{q['explicacion']}*")
                 st.markdown("---")
 
             if cant_respondidas == cant_totales and cant_totales > 0:
                 st.balloons()
                 max_score = cant_totales * 10
-                st.info(
-                    f"🎉 **¡Tanda completada!** Lograste **{st.session_state.score} de"
-                    f" {max_score} puntos posibles**."
-                )
-
+                st.info(f"🎉 **¡Tanda completada!** Lograste **{st.session_state.score} de {max_score} puntos**.")
                 col_g1, col_g2 = st.columns(2)
                 with col_g1:
                     if not st.session_state.authenticated:
-                        st.warning("🔒 Iniciá sesión en la barra lateral para guardar.")
-                    else:
-                        if st.button("💾 Guardar mi Puntaje en Google Sheets"):
-                            guardar_resultado_trivia(
-                                puntaje_obtenido=st.session_state.score,
-                                puntaje_maximo=max_score,
-                                tema=f"Tanda Aleatoria ({cant_totales} preg)",
-                            )
-                            st.cache_data.clear()
-
+                        st.warning("🔒 Iniciá sesión para guardar tu puntaje.")
+                    elif st.button("💾 Guardar mi Puntaje"):
+                        guardar_resultado_trivia(st.session_state.uid, st.session_state.score, max_score, f"Tanda Aleatoria ({cant_totales} preg)")
                 with col_g2:
                     if st.button("🔄 Nueva Tanda Aleatoria"):
-                        st.session_state.tanda_actual = preparar_tanda_preguntas(
-                            BANCO_COMPLETO, tanda_sel
-                        )
+                        st.session_state.tanda_actual = preparar_tanda_preguntas(BANCO_COMPLETO, tanda_sel)
                         st.session_state.score = 0
                         st.session_state.respondidas = set()
                         st.rerun()
 
-            st.markdown("---")
-            st.subheader("📈 Tu Historial de Evaluaciones Guardadas")
-            try:
-                conn = st.connection("gsheets", type=GSheetsConnection)
-                df_h = conn.read(
-                    spreadsheet=URL_PLANILLA, worksheet="Historial_Trivias", ttl="10m"
-                )
-                if not df_h.empty:
-                    st.dataframe(df_h, use_container_width=True)
-            except Exception:
-                st.caption("Aún no hay historial de evaluaciones registrado.")
+            if st.session_state.authenticated:
+                st.markdown("---")
+                st.subheader("📈 Tu Historial de Evaluaciones")
+                docs_h = db.collection("usuarios").document(st.session_state.uid).collection("historial_trivias").stream()
+                lista_h = [d.to_dict() for d in docs_h]
+                if lista_h:
+                    st.dataframe(pd.DataFrame(lista_h), use_container_width=True)
 
-    # --- TAB 3: TRIVIA DESAFÍO & AMIGOS ---
+    # --- TAB 3: TRIVIA DESAFÍO & AMIGOS (LIBRE SIN LOGIN) ---
     with tab3:
         st.header("👥 Trivia Express para Compartir & Desafío Diario")
-        st.info(
-            "💡 **Modo Libre / Multijugador:** Ideal para jugar con amigos y"
-            " ponerse a prueba. Respuestas al instante y **sin almacenamiento de"
-            " datos**."
-        )
-
         if not BANCO_COMPLETO:
             st.warning("No se pudo cargar el banco de preguntas.")
         else:
-            st.subheader("🔥 Pregunta Desafío del Día (Nivel Leyenda)")
-
+            st.subheader("🔥 Pregunta Desafío del Día")
             dia_del_ano = datetime.date.today().timetuple().tm_yday
-            idx_desafio = dia_del_ano % len(BANCO_COMPLETO)
-            q_dia = BANCO_COMPLETO[idx_desafio]
-
-            st.markdown(
-                f"##### 🎯 **[Tema: {q_dia['categoria']}]** {q_dia['pregunta']}"
-            )
+            q_dia = BANCO_COMPLETO[dia_del_ano % len(BANCO_COMPLETO)]
+            st.markdown(f"##### 🎯 **[Tema: {q_dia['categoria']}]** {q_dia['pregunta']}")
 
             if "desafio_respondido" not in st.session_state:
                 st.session_state.desafio_respondido = False
 
-            opc_dia_sel = st.radio(
-                "Elige la opción que consideres correcta:",
-                q_dia["opciones_orig"],
-                key="radio_desafio_dia",
-                disabled=st.session_state.desafio_respondido,
-            )
-
+            opc_dia_sel = st.radio("Elige una opción:", q_dia["opciones_orig"], key="radio_desafio_dia", disabled=st.session_state.desafio_respondido)
             if not st.session_state.desafio_respondido:
                 if st.button("💥 Validar Desafío del Día"):
                     st.session_state.desafio_respondido = True
-                    idx_elegido = q_dia["opciones_orig"].index(opc_dia_sel)
-
-                    if idx_elegido == q_dia["correcta_orig"]:
+                    if q_dia["opciones_orig"].index(opc_dia_sel) == q_dia["correcta_orig"]:
                         st.balloons()
-                        st.success(
-                            "🎉 **¡ACERTARSTE EL DESAFÍO DEL DÍA!** \nExplicación técnica:"
-                            f" *{q_dia['explicacion']}*"
-                        )
+                        st.success(f"🎉 **¡CORRECTO!** *{q_dia['explicacion']}*")
                     else:
-                        correcta_texto = q_dia["opciones_orig"][q_dia["correcta_orig"]]
-                        st.error(
-                            f"❌ **Incorrecto.** La respuesta correcta era:"
-                            f" **{correcta_texto}** \nExplicación: *{q_dia['explicacion']}*"
-                        )
+                        st.error(f"❌ **Incorrecto.** Era: **{q_dia['opciones_orig'][q_dia['correcta_orig']]}** — *{q_dia['explicacion']}*")
             else:
-                st.caption("Ya respondiste el desafío de hoy. ¡Volvé mañana para más!")
+                st.caption("Ya respondiste el desafío de hoy.")
 
             st.markdown("---")
-
             st.subheader("🎮 Trivia Rápida para Amigos")
-
             col_amg1, col_amg2 = st.columns([2, 2])
             with col_amg1:
-                cant_amigos_sel = st.selectbox(
-                    "¿Cuántas preguntas quieren responder?",
-                    [5, 10, 15, 20, len(BANCO_COMPLETO)],
-                    index=1,
-                    key="sel_cant_amigos",
-                )
+                cant_amigos_sel = st.selectbox("Cantidad de preguntas:", [5, 10, 15, 20, len(BANCO_COMPLETO)], index=1, key="sel_cant_amigos")
             with col_amg2:
                 if st.button("🎲 Iniciar Nueva Trivia para Amigos"):
-                    st.session_state.tanda_amigos = preparar_tanda_preguntas(
-                        BANCO_COMPLETO, cant_amigos_sel
-                    )
+                    st.session_state.tanda_amigos = preparar_tanda_preguntas(BANCO_COMPLETO, cant_amigos_sel)
                     st.session_state.score_amigos = 0
                     st.session_state.resp_amigos = set()
                     st.rerun()
 
-            if (
-                "tanda_amigos" not in st.session_state
-                or not st.session_state.tanda_amigos
-            ):
-                st.session_state.tanda_amigos = preparar_tanda_preguntas(
-                    BANCO_COMPLETO, cant_amigos_sel
-                )
+            if "tanda_amigos" not in st.session_state or not st.session_state.tanda_amigos:
+                st.session_state.tanda_amigos = preparar_tanda_preguntas(BANCO_COMPLETO, cant_amigos_sel)
                 st.session_state.score_amigos = 0
                 st.session_state.resp_amigos = set()
 
             tanda_amg = st.session_state.tanda_amigos
-            cant_resp_amg = len(st.session_state.resp_amigos)
-            tot_amg = len(tanda_amg)
-
-            st.caption(
-                f"Preguntas contestadas: **{cant_resp_amg} / {tot_amg}** | Score"
-                f" acumulado: **{st.session_state.score_amigos} pts**"
-            )
+            st.caption(f"Contestadas: **{len(st.session_state.resp_amigos)} / {len(tanda_amg)}** | Score: **{st.session_state.score_amigos} pts**")
             st.markdown("---")
 
             for idx_a, qa in enumerate(tanda_amg):
                 ya_resp = idx_a in st.session_state.resp_amigos
-                lbl_st = "✅ [RESPONDIDA]" if ya_resp else "⏳ [PENDIENTE]"
-
-                st.markdown(
-                    f"##### ❓ Pregunta {idx_a + 1} de {tot_amg} [{qa['categoria']}]"
-                    f" {lbl_st}: {qa['pregunta']}"
-                )
-
-                opc_amg_sel = st.radio(
-                    "Seleccioná la opción:",
-                    qa["opciones"],
-                    key=f"radio_amg_{idx_a}",
-                    disabled=ya_resp,
-                )
-
+                st.markdown(f"##### ❓ Pregunta {idx_a + 1} [{qa['categoria']}]: {qa['pregunta']}")
+                opc_amg_sel = st.radio("Seleccioná:", qa["opciones"], key=f"radio_amg_{idx_a}", disabled=ya_resp)
                 if not ya_resp:
-                    if st.button(
-                        "Comprobar Respuesta",
-                        key=f"btn_amg_{idx_a}",
-                        type="primary" if not ya_resp else "secondary",
-                    ):
+                    if st.button("Comprobar Respuesta", key=f"btn_amg_{idx_a}"):
                         st.session_state.resp_amigos.add(idx_a)
-                        idx_amg_correcta = qa["correcta"]
-                        idx_amg_elegida = qa["opciones"].index(opc_amg_sel)
-
-                        if idx_amg_elegida == idx_amg_correcta:
+                        if qa["opciones"].index(opc_amg_sel) == qa["correcta"]:
                             st.session_state.score_amigos += 10
-                            st.success(
-                                f"👏 **¡CORRECTO! (+10 pts)** \n*{qa['explicacion']}*"
-                            )
-                        else:
-                            texto_v = qa["opciones"][idx_amg_correcta]
-                            st.error(
-                                f"❌ **INCORRECTO.** \nLa opción correcta en realidad era:"
-                                f" **{texto_v}** \n*{qa['explicacion']}*"
-                            )
                         st.rerun()
                 else:
-                    st.info(
-                        f"Respuesta registrada. Opción correcta:"
-                        f" **{qa['opciones'][qa['correcta']]}**"
-                    )
-
+                    st.info(f"Correcta: **{qa['opciones'][qa['correcta']]}** — *{qa['explicacion']}*")
                 st.markdown("---")
-
-            if cant_resp_amg == tot_amg and tot_amg > 0:
-                st.balloons()
-                max_amg_pts = tot_amg * 10
-                pct_amg = round((st.session_state.score_amigos / max_amg_pts) * 100, 1)
-
-                st.success(
-                    f"🏆 **¡FIN DEL JUEGO!** \nPuntaje Final:"
-                    f" **{st.session_state.score_amigos} de {max_amg_pts} pts**"
-                    f" ({pct_amg}% de efectividad)."
-                )
-
-                if st.button("🔄 Jugar otra ronda"):
-                    st.session_state.tanda_amigos = preparar_tanda_preguntas(
-                        BANCO_COMPLETO, cant_amigos_sel
-                    )
-                    st.session_state.score_amigos = 0
-                    st.session_state.resp_amigos = set()
-                    st.rerun()
