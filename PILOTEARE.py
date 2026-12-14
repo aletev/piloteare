@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import random
 import firebase_admin
 from firebase_admin import credentials, firestore
@@ -169,14 +170,22 @@ def login_sidebar():
 # -----------------------------------------------------------------------------
 # 3. FUNCIONES DE UTILIDAD, LECTURA Y ESCRITURA EN FIRESTORE (AISLADAS POR UID)
 # -----------------------------------------------------------------------------
+def redondear_1_decimal(valor):
+    """Redondea un número a 1 decimal usando redondeo estándar (half-up)."""
+    return float(
+        Decimal(str(valor)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    )
+
+
 def calcular_horas_entre(hora_salida, hora_llegada):
-    """Calcula la duración en horas decimales entre dos horas (soporta cruce de medianoche)."""
+    """Calcula la duración en horas decimales redondeada a 1 decimal (soporta cruce de medianoche)."""
     salida_min = hora_salida.hour * 60 + hora_salida.minute
     llegada_min = hora_llegada.hour * 60 + hora_llegada.minute
     diff_min = llegada_min - salida_min
     if diff_min < 0:
         diff_min += 24 * 60
-    return round(diff_min / 60.0, 2)
+    horas_dec = Decimal(diff_min) / Decimal(60)
+    return float(horas_dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def parsear_fecha_segura(valor, default=None):
@@ -691,6 +700,9 @@ def render_ver_bitacora(df_datos, uid):
         on_select="rerun",
         selection_mode="single-row",
         column_config={
+            "Horas_DC": st.column_config.NumberColumn("Horas DC", format="%.1f"),
+            "Horas_VS": st.column_config.NumberColumn("Horas VS", format="%.1f"),
+            "Horas_Totales": st.column_config.NumberColumn("Total (hs)", format="%.1f"),
             "Leccion": st.column_config.TextColumn(
                 "Lección / Detalle", width="large"
             ),
@@ -736,9 +748,12 @@ def render_ver_bitacora(df_datos, uid):
                 c4.markdown(f"**🛬 Aterrizajes:** {vuelo.get('Aterrizajes', 'N/A')}")
 
                 c5, c6, c7, c8 = st.columns(4)
-                c5.markdown(f"**⏱️ Horas DC:** {vuelo.get('Horas_DC', 0)} hs")
-                c6.markdown(f"**⏱️ Horas VS:** {vuelo.get('Horas_VS', 0)} hs")
-                c7.markdown(f"**⏱️ Total Sesión:** {vuelo.get('Horas_Totales', 0)} hs")
+                dc_disp = pd.to_numeric(vuelo.get("Horas_DC"), errors="coerce") or 0
+                vs_disp = pd.to_numeric(vuelo.get("Horas_VS"), errors="coerce") or 0
+                tot_disp = pd.to_numeric(vuelo.get("Horas_Totales"), errors="coerce") or 0
+                c5.markdown(f"**⏱️ Horas DC:** {dc_disp:.1f} hs")
+                c6.markdown(f"**⏱️ Horas VS:** {vs_disp:.1f} hs")
+                c7.markdown(f"**⏱️ Total Sesión:** {tot_disp:.1f} hs")
                 c8.markdown(f"**🌤️ Condiciones:** {vuelo.get('Meteorologia', 'N/A')}")
 
                 st.markdown("---")
@@ -840,15 +855,17 @@ def render_ver_bitacora(df_datos, uid):
                                         "Horas DC",
                                         min_value=0.0,
                                         max_value=24.0,
-                                        value=max(0.0, dc_val),
+                                        value=redondear_1_decimal(max(0.0, dc_val)),
                                         step=0.1,
+                                        format="%.1f",
                                     )
                                     ed_vs = st.number_input(
                                         "Horas VS",
                                         min_value=0.0,
                                         max_value=24.0,
-                                        value=max(0.0, vs_val),
+                                        value=redondear_1_decimal(max(0.0, vs_val)),
                                         step=0.1,
+                                        format="%.1f",
                                     )
                                     ars_val = int(
                                         pd.to_numeric(
@@ -921,6 +938,8 @@ def render_ver_bitacora(df_datos, uid):
                                         and ed_mod_custom.strip()
                                         else info_av["modelo"]
                                     )
+                                    ed_dc_final = redondear_1_decimal(ed_dc)
+                                    ed_vs_final = redondear_1_decimal(ed_vs)
                                     datos_upd = {
                                         "Fecha": ed_fecha.strftime("%Y-%m-%d"),
                                         "Etapa": ed_etapa,
@@ -930,9 +949,9 @@ def render_ver_bitacora(df_datos, uid):
                                         "Hora_Salida": ed_h_sal.strftime("%H:%M"),
                                         "Hora_Llegada": ed_h_lle.strftime("%H:%M"),
                                         "Aterrizajes": ed_aterr,
-                                        "Horas_DC": ed_dc,
-                                        "Horas_VS": ed_vs,
-                                        "Horas_Totales": round(ed_dc + ed_vs, 2),
+                                        "Horas_DC": ed_dc_final,
+                                        "Horas_VS": ed_vs_final,
+                                        "Horas_Totales": redondear_1_decimal(ed_dc_final + ed_vs_final),
                                         "Costo_ARS": ed_ars,
                                         "Costo_USD": round(ed_usd, 2),
                                         "Leccion": ed_leccion,
@@ -1353,7 +1372,7 @@ if opcion_menu == "📝 Registrar Vuelo":
                     on_change=_sync_horas_desde_horario,
                 )
                 duracion_calc = calcular_horas_entre(hora_salida, hora_llegada)
-                st.caption(f"⏱️ Duración calculada por horario: **{duracion_calc:.2f} hs**")
+                st.caption(f"⏱️ Duración calculada por horario: **{duracion_calc:.1f} hs**")
                 aterrizajes = st.number_input(
                     "Aterrizajes Realizados (0 si es Simulador)",
                     min_value=0,
@@ -1373,6 +1392,7 @@ if opcion_menu == "📝 Registrar Vuelo":
                     min_value=0.0,
                     max_value=24.0,
                     step=0.1,
+                    format="%.1f",
                     key="reg_horas_dc",
                 )
                 horas_vs = st.number_input(
@@ -1380,16 +1400,19 @@ if opcion_menu == "📝 Registrar Vuelo":
                     min_value=0.0,
                     max_value=24.0,
                     step=0.1,
+                    format="%.1f",
                     key="reg_horas_vs",
                 )
 
-                horas_totales_vuelo = round(horas_dc + horas_vs, 2)
+                horas_dc_r = redondear_1_decimal(horas_dc)
+                horas_vs_r = redondear_1_decimal(horas_vs)
+                horas_totales_vuelo = redondear_1_decimal(horas_dc_r + horas_vs_r)
                 costo_vuelo_ars = int(horas_totales_vuelo * costo_hora_ars)
                 costo_vuelo_usd = round(horas_totales_vuelo * costo_hora_usd, 2)
 
                 st.text_input(
                     "Costo Total Calculado (en vivo)",
-                    value=f"${costo_vuelo_ars:,} ARS / USD {costo_vuelo_usd} ({horas_totales_vuelo:.2f} hs)",
+                    value=f"${costo_vuelo_ars:,} ARS / USD {costo_vuelo_usd} ({horas_totales_vuelo:.1f} hs)",
                     disabled=True,
                 )
 
@@ -1428,8 +1451,8 @@ if opcion_menu == "📝 Registrar Vuelo":
                     "Hora_Salida": hora_salida.strftime("%H:%M"),
                     "Hora_Llegada": hora_llegada.strftime("%H:%M"),
                     "Aterrizajes": aterrizajes,
-                    "Horas_DC": horas_dc,
-                    "Horas_VS": horas_vs,
+                    "Horas_DC": horas_dc_r,
+                    "Horas_VS": horas_vs_r,
                     "Horas_Totales": horas_totales_vuelo,
                     "Costo_ARS": costo_vuelo_ars,
                     "Costo_USD": costo_vuelo_usd,
